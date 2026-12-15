@@ -1,0 +1,32 @@
+langchain
+pymupdf
+torch
+torchvision
+transformers
+pillow
+pandas
+timm
+openai
+python-dotenv
+faiss-cpu
+numpy
+sentence_transformers
+jiwer
+python-Levenshtein
+nest_asyncio
+# API (Step 21)
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic>=2
+# config, tokens, structured / semi-structured ingestion (Steps 6, 8, 9)
+pyyaml
+tiktoken
+openpyxl
+pyarrow
+python-docx
+defusedxml
+# AWS deployment (shared state, S3, Bedrock)
+redis
+psycopg[binary]
+boto3

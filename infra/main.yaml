@@ -1,0 +1,1432 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  RAG document-intelligence app (upload -> dashboard -> cited answers) - CloudFront
+  serves the static UI from S3 and reaches a Fargate API through an internal ALB via
+  a CloudFront VPC origin, so nothing but CloudFront is internet-facing; RDS Postgres,
+  Valkey and EFS hold shared state for multiple API containers.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      viewer -HTTPS-> CloudFront --(default)--> S3 UI (OAC)
+                                 --(/upload,/query*,/documents*,...)--> VPC origin -> internal ALB -> Fargate API (private subnets)
+      API -> EFS (FAISS index, shared) | RDS Postgres (jobs, audit) | Valkey (rate limits, cache, lock) | S3 uploads
+      API -> NAT -> OpenAI ; API -> Bedrock (fallback LLM) ; logs/metrics -> CloudWatch -> alarms -> SNS
+    must:
+      - "only CloudFront is public: ALB internal, tasks/data in private subnets, no public IPs"
+      - "data subnets have no internet route"
+      - "all data encrypted at rest & in transit (S3 TLS-only, EFS TLS+IAM, RDS force_ssl, Valkey TLS+AUTH)"
+      - "secrets only via Secrets Manager; never plain parameters or env values"
+    ref:
+      - at: infra/README.md
+        has: deploy steps, parameters, cost, operations
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rag
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+  ImageUri:
+    Type: String
+    Description: Full ECR image URI with tag (from the bootstrap stack + docker push).
+  VpcCidr:
+    Type: String
+    Default: 10.20.0.0/16
+    AllowedPattern: "^10\\.\\d{1,3}\\.0\\.0/16$"
+  TaskCpu:
+    Type: Number
+    Default: 1024
+    AllowedValues: [1024, 2048, 4096]
+  TaskMemory:
+    Type: Number
+    Default: 6144
+    Description: MiB. Torch + reranker + PDF models need >= 6 GB while indexing.
+  DesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    Description: Baseline task count (0 = create infrastructure before the image is pushed).
+  MaxCount:
+    Type: Number
+    Default: 3
+    MinValue: 1
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+  DbBackupRetentionDays:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 35
+    Description: Automated backup retention. AWS free-plan accounts are capped at 1; raise to 7+ on a paid plan.
+  CacheNodeType:
+    Type: String
+    Default: cache.t4g.micro
+  BedrockFallbackModel:
+    Type: String
+    Default: us.anthropic.claude-haiku-5-5
+    Description: Bedrock inference profile used when OpenAI fails. Empty disables the fallback.
+  BedrockFoundationModel:
+    Type: String
+    Default: anthropic.claude-haiku-5-5
+    Description: Foundation model behind the inference profile (for the IAM policy).
+  AlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email subscribed to alarm notifications (must confirm the subscription email).
+  EdgeMode:
+    Type: String
+    Default: cloudfront
+    AllowedValues: [cloudfront, alb]
+    Description: >-
+      cloudfront = HTTPS via CloudFront to an internal ALB (target design).
+      alb = interim, for accounts CloudFront has not verified yet - internet-facing ALB on HTTP,
+      reachable only from AllowedIngressCidr.
+  AllowedIngressCidr:
+    Type: String
+    Default: 127.0.0.1/32
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/(\\d|[12]\\d|3[0-2])$"
+    Description: EdgeMode=alb only - the client CIDR allowed to reach the ALB (e.g. your IP/32). Never 0.0.0.0/0.
+
+Conditions:
+  UseCloudFront: !Equals [!Ref EdgeMode, cloudfront]
+  HasBedrock: !Not [!Equals [!Ref BedrockFallbackModel, ""]]
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+
+Mappings:
+  ElbLogAccount:            # regional Elastic Load Balancing accounts for access-log delivery
+    us-east-1: {Account: "127311923021"}
+    us-east-2: {Account: "033677994240"}
+    us-west-2: {Account: "797873946194"}
+    eu-west-1: {Account: "156460612806"}
+    ap-south-1: {Account: "718504428378"}
+    ap-southeast-1: {Account: "114774131450"}
+
+Resources:
+  # ===================================================================== network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "dedicated network; 3 tiers x 2 AZs (public: NAT only | app: ALB+tasks+EFS | data: RDS+Valkey)"
+        must: ["CIDR change replaces the VPC and everything in it"]
+        mutable: must-never-change
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-vpc"}, {Key: Project, Value: !Ref ProjectName}]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "egress for NAT; also required by CloudFront VPC origins even though ALB is internal"
+    Properties:
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-igw"}]
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 64, 8]]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-a"}]
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 64, 8]]
+      MapPublicIpOnLaunch: false
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public-b"}]
+
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [10, !Cidr [!Ref VpcCidr, 64, 8]]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app-a"}]
+
+  AppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [11, !Cidr [!Ref VpcCidr, 64, 8]]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app-b"}]
+
+  DataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [20, !Cidr [!Ref VpcCidr, 64, 8]]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-data-a"}]
+
+  DataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      MapPublicIpOnLaunch: false
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [21, !Cidr [!Ref VpcCidr, 64, 8]]
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-data-b"}]
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nat"}]
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "lean profile: ONE NAT (AZ-a) for task egress to OpenAI; HA would add one per AZ (+~$33/mo)"
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-nat"}]
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-public"}]
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRouteTable}
+
+  PublicSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRouteTable}
+
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-app"}]
+
+  AppDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  AppSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppSubnetA, RouteTableId: !Ref AppRouteTable}
+
+  AppSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref AppSubnetB, RouteTableId: !Ref AppRouteTable}
+
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "isolated tier"
+        must: ["never add a 0.0.0.0/0 route: databases stay offline"]
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{Key: Name, Value: !Sub "${AWS::StackName}-data"}]
+
+  DataSubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataSubnetA, RouteTableId: !Ref DataRouteTable}
+
+  DataSubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref DataSubnetB, RouteTableId: !Ref DataRouteTable}
+
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "free; S3 + ECR layer pulls skip the NAT (saves NAT data charges on the ~6 GB image)"
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRouteTable, !Ref DataRouteTable]
+
+  LogsKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "CMK for CloudWatch log groups (API + flow logs); rotation on"
+        must: ["Retain: deleting it makes the encrypted logs unreadable"]
+    Properties:
+      Description: Encrypts the RAG app CloudWatch log groups
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: {AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root"}
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: CloudWatchLogs
+            Effect: Allow
+            Principal: {Service: !Sub "logs.${AWS::Region}.amazonaws.com"}
+            Action: [kms:Encrypt*, kms:Decrypt*, kms:ReEncrypt*, kms:GenerateDataKey*, kms:Describe*]
+            Resource: "*"
+            Condition:
+              ArnLike:
+                kms:EncryptionContext:aws:logs:arn: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+      KmsKeyId: !GetAtt LogsKey.Arn
+
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: vpc-flow-logs.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !GetAtt FlowLogGroup.Arn
+
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: REJECT
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+
+  # ===================================================================== security groups
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "cloudfront mode: VPC-origin ENIs live inside the VPC, so VPC CIDR is the only source (+ secret origin header). alb mode: one allow-listed client CIDR"
+        must: ["never 0.0.0.0/0"]
+    Properties:
+      GroupDescription: Internal ALB - reachable only from inside the VPC (CloudFront VPC origin)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !If [UseCloudFront, !Ref VpcCidr, !Ref AllowedIngressCidr]
+          Description: !If [UseCloudFront, CloudFront VPC origin ENIs, Allow-listed client]
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          CidrIp: !Ref VpcCidr
+          Description: to API tasks
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API tasks - inbound from the ALB only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: ALB
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS to OpenAI, Bedrock, ECR, Secrets Manager, CloudWatch, S3
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          CidrIp: !Ref VpcCidr
+          Description: EFS
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref VpcCidr
+          Description: Postgres
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          CidrIp: !Ref VpcCidr
+          Description: Valkey
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EFS - NFS from API tasks only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 2049, ToPort: 2049, SourceSecurityGroupId: !Ref TaskSecurityGroup, Description: API tasks}
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: no egress}
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Postgres - from API tasks only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 5432, ToPort: 5432, SourceSecurityGroupId: !Ref TaskSecurityGroup, Description: API tasks}
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: no egress}
+
+  CacheSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Valkey - from API tasks only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 6379, ToPort: 6379, SourceSecurityGroupId: !Ref TaskSecurityGroup, Description: API tasks}
+      SecurityGroupEgress:
+        - {IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: no egress}
+
+  # ===================================================================== secrets
+  OpenAIKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "created with a placeholder; the operator puts the real key with put-secret-value (never in the template)"
+        must: ["stack updates must not overwrite the real value -> SecretString only set at create"]
+    Properties:
+      Description: OpenAI API key for the RAG app (replace the placeholder value)
+      SecretString: REPLACE_ME
+
+  AdminApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Admin API key for the RAG app (enter it in the web UI)
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  IndexSigningKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: HMAC key that signs the vector index manifest
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  OriginVerifySecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "shared secret header CloudFront -> ALB; ALB returns 403 without it (defence in depth for the internal ALB)"
+    Properties:
+      Description: Secret header value CloudFront sends to the ALB
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  CacheAuthTokenSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Valkey AUTH token
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ===================================================================== storage
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "static UI (index.html + vendored Chart.js) served by CloudFront via OAC - replaces a separate frontend container"
+        must: ["no public access; only the distribution may read"]
+        mutable: change-with-constraints
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      VersioningConfiguration: {Status: Enabled}
+      LoggingConfiguration: {DestinationBucketName: !Ref LogsBucket, LogFilePrefix: s3/frontend/}
+      LifecycleConfiguration:
+        Rules: [{Id: old-versions, Status: Enabled, NoncurrentVersionExpiration: {NoncurrentDays: 30}}]
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - !If
+            - UseCloudFront
+            - Sid: CloudFrontRead
+              Effect: Allow
+              Principal: {Service: cloudfront.amazonaws.com}
+              Action: s3:GetObject
+              Resource: !Sub "${FrontendBucket.Arn}/*"
+              Condition:
+                StringEquals:
+                  AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}"
+            - !Ref AWS::NoValue
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt FrontendBucket.Arn, !Sub "${FrontendBucket.Arn}/*"]
+            Condition: {Bool: {aws:SecureTransport: false}}
+
+  UploadsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "original uploaded documents (source of truth for re-indexing); app deletes every version on document delete"
+        must: ["private, KMS-encrypted, TLS-only", "Retain: holds customer data"]
+        mutable: review-required
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: aws:kms}
+            BucketKeyEnabled: true
+      VersioningConfiguration: {Status: Enabled}
+      LoggingConfiguration: {DestinationBucketName: !Ref LogsBucket, LogFilePrefix: s3/uploads/}
+      LifecycleConfiguration:
+        Rules: [{Id: old-versions, Status: Enabled, NoncurrentVersionExpiration: {NoncurrentDays: 30}}]
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  UploadsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref UploadsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt UploadsBucket.Arn, !Sub "${UploadsBucket.Arn}/*"]
+            Condition: {Bool: {aws:SecureTransport: false}}
+
+  LogsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "ALB access logs (ALB requires SSE-S3)"
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      OwnershipControls: {Rules: [{ObjectOwnership: BucketOwnerEnforced}]}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+      VersioningConfiguration: {Status: Enabled}
+      LifecycleConfiguration:
+        Rules: [{Id: expire-logs, Status: Enabled, ExpirationInDays: 90, NoncurrentVersionExpiration: {NoncurrentDays: 7}}]
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  LogsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LogsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AlbAccessLogs
+            Effect: Allow
+            Principal:
+              AWS: !Sub
+                - "arn:${AWS::Partition}:iam::${ElbAccount}:root"
+                - ElbAccount: !FindInMap [ElbLogAccount, !Ref "AWS::Region", Account]
+            Action: s3:PutObject
+            Resource: !Sub "${LogsBucket.Arn}/alb/AWSLogs/${AWS::AccountId}/*"
+          - Sid: S3ServerAccessLogs
+            Effect: Allow
+            Principal: {Service: logging.s3.amazonaws.com}
+            Action: s3:PutObject
+            Resource: !Sub "${LogsBucket.Arn}/s3/*"
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt LogsBucket.Arn, !Sub "${LogsBucket.Arn}/*"]
+            Condition: {Bool: {aws:SecureTransport: false}}
+
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "shared /app/data (FAISS index, dashboards, processed JSON) for every API task; replaces local disk"
+        must: ["Retain: holds the index", "encrypted; TLS + IAM enforced by FileSystemPolicy"]
+        mutable: review-required
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      BackupPolicy: {Status: ENABLED}
+      LifecyclePolicies: [{TransitionToIA: AFTER_30_DAYS}]
+      FileSystemPolicy:
+        Version: "2012-10-17"
+        Statement:
+          # Having a policy removes EFS's default "allow any client": access now needs an
+          # IAM allow (TaskRole, scoped to the access point) and TLS.
+          - Sid: DenyNonTls
+            Effect: Deny
+            Principal: {AWS: "*"}
+            Action: "*"
+            Condition: {Bool: {aws:SecureTransport: false}}
+      FileSystemTags: [{Key: Name, Value: !Sub "${AWS::StackName}-data"}]
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties: {FileSystemId: !Ref FileSystem, SubnetId: !Ref AppSubnetA, SecurityGroups: [!Ref EfsSecurityGroup]}
+
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties: {FileSystemId: !Ref FileSystem, SubnetId: !Ref AppSubnetB, SecurityGroups: [!Ref EfsSecurityGroup]}
+
+  DataAccessPoint:
+    Type: AWS::EFS::AccessPoint
+    Properties:
+      FileSystemId: !Ref FileSystem
+      PosixUser: {Uid: "1000", Gid: "1000"}
+      RootDirectory:
+        Path: /rag-data
+        CreationInfo: {OwnerUid: "1000", OwnerGid: "1000", Permissions: "750"}
+
+  # ===================================================================== database + cache
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Isolated data subnets
+      SubnetIds: [!Ref DataSubnetA, !Ref DataSubnetB]
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Family: postgres18
+      Description: Force TLS connections
+      Parameters:
+        rds.force_ssl: "1"
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "indexing jobs (status shared across tasks) + durable audit trail; lean = single-AZ t4g.micro"
+        must: ["password managed by RDS in Secrets Manager", "not publicly accessible", "Snapshot on delete/replace"]
+        mutable: review-required
+        mutability: {DBInstanceClass: free-to-tune, MultiAZ: free-to-tune, AllocatedStorage: change-with-constraints}
+    Properties:
+      Engine: postgres
+      EngineVersion: "18.6"
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: "20"
+      MaxAllocatedStorage: 100
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: rag
+      MasterUsername: rag_admin
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBParameterGroupName: !Ref DbParameterGroup
+      VPCSecurityGroups: [!Ref DbSecurityGroup]
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: !Ref DbBackupRetentionDays
+      DeletionProtection: true
+      CopyTagsToSnapshot: true
+      AutoMinorVersionUpgrade: true
+      EnableCloudwatchLogsExports: [postgresql]
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DbMonitoringRole.Arn
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  DbMonitoringRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: monitoring.rds.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole"
+
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Isolated data subnets
+      SubnetIds: [!Ref DataSubnetA, !Ref DataSubnetB]
+
+  Cache:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Valkey (Redis-compatible, ~20% cheaper): per-caller rate limits, answer cache, cluster-wide indexing lock; ephemeral data only"
+        must: ["TLS + AUTH token required (app uses rediss://)"]
+        mutable: change-with-constraints
+    Properties:
+      ReplicationGroupDescription: RAG app rate limits, answer cache and locks
+      Engine: valkey
+      EngineVersion: "8.0"
+      CacheNodeType: !Ref CacheNodeType
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      TransitEncryptionEnabled: true
+      AtRestEncryptionEnabled: true
+      AuthToken: !Sub "{{resolve:secretsmanager:${CacheAuthTokenSecret}:SecretString}}"
+      Port: 6379
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      SecurityGroupIds: [!Ref CacheSecurityGroup]
+      SnapshotRetentionLimit: 1
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  # ===================================================================== load balancer
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: LogsBucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "internal ALB spreads requests over API tasks; long idle timeout for streamed answers"
+        must: ["cloudfront mode: Scheme internal, only reachable through the CloudFront VPC origin", "alb mode: SG limited to AllowedIngressCidr"]
+        mutable: change-with-constraints
+    Properties:
+      Scheme: !If [UseCloudFront, internal, internet-facing]
+      Type: application
+      Subnets: !If [UseCloudFront, [!Ref AppSubnetA, !Ref AppSubnetB], [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: idle_timeout.timeout_seconds, Value: "900"}
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: "true"}
+        - {Key: access_logs.s3.enabled, Value: "true"}
+        - {Key: access_logs.s3.bucket, Value: !Ref LogsBucket}
+        - {Key: access_logs.s3.prefix, Value: alb}
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  ApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 5
+      Matcher: {HttpCode: "200"}
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: "30"}
+
+  AlbListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - !If
+          - UseCloudFront
+          - Type: fixed-response
+            FixedResponseConfig: {StatusCode: "403", ContentType: text/plain, MessageBody: Forbidden}
+          - Type: forward
+            TargetGroupArn: !Ref ApiTargetGroup
+
+  AlbForwardFromCloudFront:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Condition: UseCloudFront
+    Properties:
+      ListenerArn: !Ref AlbListener
+      Priority: 1
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig:
+            HttpHeaderName: X-Origin-Verify
+            Values: [!Sub "{{resolve:secretsmanager:${OriginVerifySecret}:SecretString}}"]
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  # ===================================================================== CloudFront
+  AlbVpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "CloudFront reaches the INTERNAL ALB over AWS's network; no public ALB, no cert/domain needed"
+    Properties:
+      VpcOriginEndpointConfig:
+        Name: !Sub "${AWS::StackName}-alb"
+        Arn: !Ref Alb
+        HTTPPort: 80
+        HTTPSPort: 443
+        OriginProtocolPolicy: http-only
+
+  FrontendOac:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: UseCloudFront
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-frontend"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  UiHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: UseCloudFront
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${AWS::StackName}-ui-headers"
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            Override: true
+          ContentTypeOptions: {Override: true}
+          FrameOptions: {FrameOption: DENY, Override: true}
+          ReferrerPolicy: {ReferrerPolicy: no-referrer, Override: true}
+          StrictTransportSecurity: {AccessControlMaxAgeSec: 63072000, IncludeSubdomains: true, Override: true}
+
+  ApiHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "API sets its own CSP (relaxed for /docs); CloudFront only adds HSTS"
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${AWS::StackName}-api-headers"
+        SecurityHeadersConfig:
+          StrictTransportSecurity: {AccessControlMaxAgeSec: 63072000, IncludeSubdomains: true, Override: true}
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: UseCloudFront
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "single HTTPS origin for UI + API (same-origin -> no CORS); edge caching for the UI; Shield Standard DDoS protection"
+        must:
+          - "API behaviors: caching disabled, all methods, Compress false on /query* (SSE streaming)"
+          - "origin read timeout 60 s max -> uploads are async jobs (ASYNC_INDEXING=true)"
+        mutable: change-with-constraints
+    Properties:
+      DistributionConfig:
+        Comment: !Sub "${AWS::StackName} RAG app"
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_200
+        DefaultRootObject: index.html
+        ViewerCertificate: {CloudFrontDefaultCertificate: true}
+        Origins:
+          - Id: ui
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOac.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+          - Id: api
+            DomainName: !GetAtt Alb.DNSName
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt AlbVpcOrigin.Id
+              OriginReadTimeout: 60
+              OriginKeepaliveTimeout: 60
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Sub "{{resolve:secretsmanager:${OriginVerifySecret}:SecretString}}"
+        DefaultCacheBehavior:
+          TargetOriginId: ui
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
+          ResponseHeadersPolicyId: !Ref UiHeadersPolicy
+        CacheBehaviors:
+          - PathPattern: /query*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            Compress: false
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad        # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /upload
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /index
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /documents*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /dashboard/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /jobs/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /health
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /docs*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+          - PathPattern: /openapi.json
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ApiHeadersPolicy
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  # ===================================================================== ECS / Fargate
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}/api"
+      RetentionInDays: 30
+      KmsKeyId: !GetAtt LogsKey.Arn
+
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterSettings: [{Name: containerInsights, Value: enabled}]
+      CapacityProviders: [FARGATE]
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "ECS agent: pull image, write logs, inject the listed secrets only"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+      Policies:
+        - PolicyName: read-app-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref OpenAIKeySecret
+                  - !Ref AdminApiKeySecret
+                  - !Ref IndexSigningKeySecret
+                  - !Ref CacheAuthTokenSecret
+                  - !GetAtt Database.MasterUserSecret.SecretArn
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "app permissions: EFS via access point, uploads bucket objects, Bedrock fallback model only"
+        must: ["least privilege; no wildcards beyond the named resources"]
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: app-access
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: EfsMount
+                Effect: Allow
+                Action: [elasticfilesystem:ClientMount, elasticfilesystem:ClientWrite]
+                Resource: !GetAtt FileSystem.Arn
+                Condition:
+                  StringEquals:
+                    elasticfilesystem:AccessPointArn: !Sub "arn:${AWS::Partition}:elasticfilesystem:${AWS::Region}:${AWS::AccountId}:access-point/${DataAccessPoint}"
+              - Sid: UploadsObjects
+                Effect: Allow
+                Action: [s3:PutObject, s3:GetObject, s3:DeleteObject, s3:DeleteObjectVersion]
+                Resource: !Sub "${UploadsBucket.Arn}/uploads/*"
+              - Sid: UploadsListVersions
+                Effect: Allow
+                Action: [s3:ListBucketVersions, s3:ListBucket]
+                Resource: !GetAtt UploadsBucket.Arn
+        - !If
+          - HasBedrock
+          - PolicyName: bedrock-fallback
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockFallbackModel}"
+                    - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/${BedrockFoundationModel}"
+          - !Ref AWS::NoValue
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "read-only root fs; writable: EFS /app/data, ephemeral /tmp + /app/logs; secrets injected from Secrets Manager"
+        must: ["container runs as uid 1000 (matches EFS access point)"]
+        mutability: {Cpu: free-to-tune, Memory: free-to-tune}
+    Properties:
+      Family: !Sub "${AWS::StackName}-api"
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      EphemeralStorage: {SizeInGiB: 40}
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      Volumes:
+        - Name: data
+          EFSVolumeConfiguration:
+            FilesystemId: !Ref FileSystem
+            TransitEncryption: ENABLED
+            AuthorizationConfig: {AccessPointId: !Ref DataAccessPoint, IAM: ENABLED}
+        - Name: tmp
+        - Name: logs
+      ContainerDefinitions:
+        # Fargate scratch volumes mount root-owned 0755; the API runs as uid 1000.
+        # This one-shot container fixes ownership, exits, and only then does the API start.
+        - Name: volume-permissions
+          Image: !Ref ImageUri
+          Essential: false
+          User: "0"
+          ReadonlyRootFilesystem: true
+          EntryPoint: ["sh", "-c"]
+          Command: ["chown 1000:1000 /app/logs && chmod 1777 /tmp"]
+          MountPoints:
+            - {SourceVolume: tmp, ContainerPath: /tmp}
+            - {SourceVolume: logs, ContainerPath: /app/logs}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: init
+        - Name: api
+          Image: !Ref ImageUri
+          Essential: true
+          DependsOn: [{ContainerName: volume-permissions, Condition: SUCCESS}]
+          ReadonlyRootFilesystem: true
+          PortMappings: [{ContainerPort: 8000, Protocol: tcp}]
+          MountPoints:
+            - {SourceVolume: data, ContainerPath: /app/data}
+            - {SourceVolume: tmp, ContainerPath: /tmp}
+            - {SourceVolume: logs, ContainerPath: /app/logs}
+          Environment:
+            - {Name: ASYNC_INDEXING, Value: "true"}
+            - {Name: AUDIT_STDOUT, Value: "true"}
+            - {Name: LOG_LEVEL, Value: INFO}
+            - {Name: REDIS_HOST, Value: !GetAtt Cache.PrimaryEndPoint.Address}
+            - {Name: REDIS_PORT, Value: !GetAtt Cache.PrimaryEndPoint.Port}
+            - {Name: DB_HOST, Value: !GetAtt Database.Endpoint.Address}
+            - {Name: DB_PORT, Value: !GetAtt Database.Endpoint.Port}
+            - {Name: DB_NAME, Value: rag}
+            - {Name: DB_USER, Value: rag_admin}
+            - {Name: UPLOADS_BUCKET, Value: !Ref UploadsBucket}
+            - {Name: BEDROCK_FALLBACK_MODEL, Value: !Ref BedrockFallbackModel}
+          Secrets:
+            - {Name: OPENAI_API_KEY, ValueFrom: !Ref OpenAIKeySecret}
+            - {Name: ADMIN_API_KEY, ValueFrom: !Ref AdminApiKeySecret}
+            - {Name: INDEX_SIGNING_KEY, ValueFrom: !Ref IndexSigningKeySecret}
+            - {Name: REDIS_AUTH_TOKEN, ValueFrom: !Ref CacheAuthTokenSecret}
+            - {Name: DB_PASSWORD, ValueFrom: !Sub "${Database.MasterUserSecret.SecretArn}:password::"}
+          HealthCheck:
+            Command: ["CMD-SHELL", "curl -fsS http://localhost:8000/health || exit 1"]
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 180
+          StopTimeout: 120
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ApiLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: [AlbListener, MountTargetA, MountTargetB]
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "private tasks, rolling deploy with circuit-breaker rollback; long grace period for model loading"
+    Properties:
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref TaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: 300
+      EnableExecuteCommand: false
+      PropagateTags: SERVICE
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: [!Ref AppSubnetA, !Ref AppSubnetB]
+          SecurityGroups: [!Ref TaskSecurityGroup]
+      LoadBalancers:
+        - {ContainerName: api, ContainerPort: 8000, TargetGroupArn: !Ref ApiTargetGroup}
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  ScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub "service/${Cluster}/${Service.Name}"
+      MinCapacity: !Ref DesiredCount
+      MaxCapacity: !Ref MaxCount
+
+  CpuScalingPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: cpu-70
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70
+        ScaleInCooldown: 600
+        ScaleOutCooldown: 120
+        PredefinedMetricSpecification: {PredefinedMetricType: ECSServiceAverageCPUUtilization}
+
+  # ===================================================================== monitoring + notifications
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      KmsMasterKeyId: alias/aws/sns
+      Tags: [{Key: Project, Value: !Ref ProjectName}]
+
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudWatchAlarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+
+  AlertsEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlertEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  AuthFailureMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: '{ $.event = "auth_failed" }'
+      MetricTransformations: [{MetricNamespace: !Sub "${ProjectName}/Security", MetricName: AuthFailures, MetricValue: "1", DefaultValue: 0}]
+
+  RateLimitedMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: '{ $.event = "rate_limited" }'
+      MetricTransformations: [{MetricNamespace: !Sub "${ProjectName}/Security", MetricName: RateLimited, MetricValue: "1", DefaultValue: 0}]
+
+  BlockedQueryMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: '{ ($.event = "query") && ($.blocked IS TRUE) }'
+      MetricTransformations: [{MetricNamespace: !Sub "${ProjectName}/Security", MetricName: BlockedQueries, MetricValue: "1", DefaultValue: 0}]
+
+  UploadFailureMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref ApiLogGroup
+      FilterPattern: '{ $.event = "upload_failed" }'
+      MetricTransformations: [{MetricNamespace: !Sub "${ProjectName}/App", MetricName: UploadFailures, MetricValue: "1", DefaultValue: 0}]
+
+  AuthFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Many failed API-key attempts (possible key guessing)
+      Namespace: !Sub "${ProjectName}/Security"
+      MetricName: AuthFailures
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 50
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  BlockedQueryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Many questions blocked by the input guardrail (possible attack)
+      Namespace: !Sub "${ProjectName}/Security"
+      MetricName: BlockedQueries
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 20
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  UploadFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Document indexing failures
+      Namespace: !Sub "${ProjectName}/App"
+      MetricName: UploadFailures
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: API returning 5xx errors
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions: [{Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  UnhealthyTargetsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: No healthy API task behind the load balancer
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - {Name: LoadBalancer, Value: !GetAtt Alb.LoadBalancerFullName}
+        - {Name: TargetGroup, Value: !GetAtt ApiTargetGroup.TargetGroupFullName}
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  ApiMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: API tasks close to their memory limit
+      Namespace: AWS/ECS
+      MetricName: MemoryUtilization
+      Dimensions:
+        - {Name: ClusterName, Value: !Ref Cluster}
+        - {Name: ServiceName, Value: !GetAtt Service.Name}
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  DbStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Database free storage below 2 GB
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 2147483648
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  DbCpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Database CPU high
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions: [{Name: DBInstanceIdentifier, Value: !Ref Database}]
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  CacheMemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Valkey memory above 80 percent
+      Namespace: AWS/ElastiCache
+      MetricName: DatabaseMemoryUsagePercentage
+      Dimensions: [{Name: ReplicationGroupId, Value: !Ref Cache}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-rag"
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Requests and 5xx","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${AlbName}"],[".","HTTPCode_Target_5XX_Count",".","."]]}},
+           {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Response time (p90, s)","region":"${AWS::Region}","stat":"p90","period":300,
+            "metrics":[["AWS/ApplicationELB","TargetResponseTime","LoadBalancer","${AlbName}"]]}},
+           {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"API CPU / memory %","region":"${AWS::Region}","stat":"Average","period":300,
+            "metrics":[["AWS/ECS","CPUUtilization","ClusterName","${Cluster}","ServiceName","${ServiceName}"],[".","MemoryUtilization",".",".",".","."]]}},
+           {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Security events","region":"${AWS::Region}","stat":"Sum","period":300,
+            "metrics":[["${ProjectName}/Security","AuthFailures"],[".","RateLimited"],[".","BlockedQueries"],["${ProjectName}/App","UploadFailures"]]}}
+          ]}
+        - AlbName: !GetAtt Alb.LoadBalancerFullName
+          ServiceName: !GetAtt Service.Name
+
+Outputs:
+  AppUrl:
+    Description: Open this in a browser.
+    Value: !If [UseCloudFront, !Sub "https://${Distribution.DomainName}", !Sub "http://${Alb.DNSName}"]
+  DistributionId:
+    Condition: UseCloudFront
+    Value: !Ref Distribution
+  FrontendBucketName:
+    Description: aws s3 sync frontend/ s3://<this>/
+    Value: !Ref FrontendBucket
+  UploadsBucketName:
+    Value: !Ref UploadsBucket
+  AdminApiKeySecretArn:
+    Description: aws secretsmanager get-secret-value --secret-id <this> --query SecretString
+    Value: !Ref AdminApiKeySecret
+  OpenAIKeySecretArn:
+    Description: aws secretsmanager put-secret-value --secret-id <this> --secret-string sk-...
+    Value: !Ref OpenAIKeySecret
+  ClusterName:
+    Value: !Ref Cluster
+  ServiceName:
+    Value: !GetAtt Service.Name
+  ApiLogGroupName:
+    Value: !Ref ApiLogGroup
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  DatabaseEndpoint:
+    Value: !GetAtt Database.Endpoint.Address

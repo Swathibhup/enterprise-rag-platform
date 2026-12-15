@@ -1,0 +1,16 @@
+[
+  {
+    "id": "Q01",
+    "category": "product_basics",
+    "question": "<A question a user would ask about your document>",
+    "ground_truth": "<The correct answer, written from the document>",
+    "relevant_pages": [4, 5]
+  },
+  {
+    "id": "Q02",
+    "category": "fees",
+    "question": "<A question whose answer contains numbers, e.g. a fee or a limit>",
+    "ground_truth": "<The answer including the exact numbers, used for numerical F1>",
+    "relevant_pages": [12]
+  }
+]

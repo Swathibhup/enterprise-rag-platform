@@ -1,0 +1,75 @@
+# ------------------------------------------------------------------
+# Security configuration (enterprise-ai-security review fixes)
+# Secrets never live here — API keys and signing keys come from .env.
+# ------------------------------------------------------------------
+
+auth:                                  # finding 1 — IAM-01/02, APP-01/02
+  # Keys come from the environment:
+  #   API_KEYS        comma-separated "name:key" (or bare key) — role "user"
+  #   ADMIN_API_KEYS  same format — role "admin" (sees / deletes every document)
+  # Clients send   X-API-Key: <key>   or   Authorization: Bearer <key>
+  #
+  # With no keys configured, only requests from this machine (127.0.0.1 / ::1)
+  # are accepted, as the local admin. Anything else gets 401.
+  allow_local_without_key: true
+  public_paths: ["/", "/health", "/vendor/chart.umd.min.js"]
+
+rate_limits:                           # finding 5 — APP-03, LLM-14, MON-07
+  enabled: true
+  requests_per_minute: 120             # any endpoint, per caller
+  queries_per_minute: 20               # /query + /query/stream, per caller
+  queries_per_day: 500                 # spending cap: each query = up to 4 LLM calls
+  uploads_per_hour: 20
+  max_concurrent_indexing: 1           # one indexing job at a time (server-wide)
+
+audit:                                 # finding 9 — MON-01/03/04
+  enabled: true
+  path: logs/audit.jsonl
+  max_bytes: 10485760                  # rotate at 10 MB
+  backups: 5
+
+uploads:                               # finding 8 — APP-09, RAG-01/02/03
+  verify_signature: true               # file content must match its extension
+  max_zip_uncompressed_mb: 500         # docx / xlsx zip-bomb limits
+  max_zip_ratio: 100
+  max_zip_entries: 10000
+  max_pdf_pages: 1000
+  reject_encrypted_pdf: true
+  max_image_pixels: 50000000
+  malware_scan: auto                   # auto (use ClamAV if installed) | required | off
+  malware_scan_timeout_sec: 120
+  isolate_parsing: true                # parse + index in a separate, killable process
+  parse_timeout_sec: 1800
+
+documents:                             # finding 4 — LLM-07, RAG-04/11 (indirect injection)
+  neutralize_injections: true          # strip instruction-like text from document chunks
+  drop_hidden_pdf_text: true           # tiny (< min_font_pt) or off-page PDF text is skipped
+  min_font_pt: 1.5
+
+privacy:                               # finding 7 — DATA-02/06, MON-02
+  mask_pii_before_llm: true            # mask PII in document text before embedding / LLM / disk
+  allow_external_media_processing: true  # images / audio / video are sent to OpenAI as-is;
+                                         # set false to reject those uploads
+  save_prompts: false                  # write the last prompt to data/prompts/ (debug only)
+
+guardrails:                            # finding 11 — LLM-01/06
+  normalize_obfuscation: true          # NFKC, zero-width chars, leetspeak, base64 payloads
+  moderation_on_output: true           # OpenAI moderation on the final answer (when enabled)
+
+tenancy:                               # finding 12 — IAM-09, RAG-13/16
+  # Users see documents they uploaded plus documents uploaded by admins.
+  # Admins see everything. Cached answers are never shared between callers.
+  isolate_user_documents: true
+
+index:                                 # finding 13 — RAG-15
+  # SHA-256 manifest of the index files, HMAC-signed when INDEX_SIGNING_KEY is set.
+  verify_integrity: true
+  trust_unsigned_legacy: true          # an index without a manifest is trusted once and signed
+
+models:                                # finding 3 / 13 — SUP-03
+  # Hugging Face models load only at these exact commits.
+  revisions:
+    cross-encoder/ms-marco-MiniLM-L-6-v2: 233902d25c440f23af6f7d6e94d2946bac0bee0a
+    microsoft/table-transformer-detection: 2357cbe2b5a5d1c03e54f32764f06058933b65ab
+    Salesforce/blip-image-captioning-base: 82a37760796d32b1411fe092ab5d4e227313294b
+    microsoft/table-transformer-structure-recognition: f4d4bdc85c3fe4b1fa49658882a5d38bbdd0f343

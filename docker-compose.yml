@@ -1,0 +1,30 @@
+services:
+  rag-api:
+    build: .
+    image: data-intelligence-rag:latest
+    container_name: data-intelligence-rag
+    ports:
+      # Bound to this machine only. To serve your network, change to "8000:8000"
+      # (API keys are always required for requests coming through Docker).
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env                      # OPENAI_API_KEY, ADMIN_API_KEYS / API_KEYS, INDEX_SIGNING_KEY
+    environment:
+      LOG_LEVEL: INFO
+    volumes:
+      - ./data:/app/data          # index, uploads and dashboards survive restarts
+      - ./logs:/app/logs          # audit log (logs/audit.jsonl)
+      - hf-cache:/app/.cache/huggingface
+    # ---- runtime hardening: limits what a malicious upload could do ----
+    read_only: true               # code and system files can't be modified
+    tmpfs:
+      - /tmp:size=1g
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 8g
+    pids_limit: 512
+    restart: unless-stopped
+
+volumes:
+  hf-cache:

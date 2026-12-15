@@ -1,0 +1,191 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  RAG app bootstrap - ECR repository for the API image and an S3 bucket for
+  packaged CloudFormation templates; deployed first because the main stack's
+  Fargate service needs an image to exist before it can start.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: "bootstrap stack -> push image -> main.yaml (VPC, CloudFront, ALB, Fargate, RDS, Valkey, S3, CW, SNS)"
+    ref:
+      - at: infra/README.md
+        has: deploy order, parameters, operations
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: rag
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Short lowercase name used to tag and name resources.
+
+Resources:
+  ApiRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "API image store; immutable tags so a deployed tag always means the same image; scan-on-push for CVEs"
+        must:
+          - "tags immutable: deploy a new tag per build, never overwrite"
+        mutable: change-with-constraints
+    Properties:
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"keep last 10 images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
+            "action":{"type":"expire"}}]}
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  TemplateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "main.yaml > 51,200 B inline limit -> deploy uploads it here; holds no app data"
+        mutable: free-to-tune
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-templates
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+  TemplateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TemplateBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt TemplateBucket.Arn
+              - !Sub "${TemplateBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+
+  ImageBuildRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "CodeBuild builds the image inside AWS - a multi-GB push from a slow home uplink kept timing out"
+        must: ["push only to ApiRepository", "read sources only from TemplateBucket src/"]
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: codebuild.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {aws:SourceAccount: !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${AWS::StackName}-image*"
+              - Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub "${TemplateBucket.Arn}/src/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !GetAtt ApiRepository.Arn
+
+  ImageBuild:
+    Type: AWS::CodeBuild::Project
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "docker build + push next to ECR; source = zip uploaded to TemplateBucket/src/source.zip"
+        must: ["privileged mode (docker daemon)", "IMAGE_TAG passed per build (repository tags are immutable)"]
+    Properties:
+      Name: !Sub "${AWS::StackName}-image"
+      ServiceRole: !GetAtt ImageBuildRole.Arn
+      Source:
+        Type: S3
+        Location: !Sub "${TemplateBucket}/src/source.zip"
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin ${REPOSITORY_URI%%/*}
+            build:
+              commands:
+                - docker build --build-arg BASE_IMAGE=$BASE_IMAGE -t $REPOSITORY_URI:$IMAGE_TAG .
+            post_build:
+              commands:
+                - docker push $REPOSITORY_URI:$IMAGE_TAG
+      Artifacts: {Type: NO_ARTIFACTS}
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - {Name: REPOSITORY_URI, Value: !GetAtt ApiRepository.RepositoryUri}
+          - {Name: IMAGE_TAG, Value: latest-build}
+          - {Name: BASE_IMAGE, Value: "public.ecr.aws/docker/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"}
+      TimeoutInMinutes: 90
+      LogsConfig:
+        CloudWatchLogs: {Status: ENABLED}
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+
+Outputs:
+  ImageBuildProject:
+    Description: aws codebuild start-build --project-name <this> --environment-variables-override name=IMAGE_TAG,value=<tag>
+    Value: !Ref ImageBuild
+  RepositoryUri:
+    Description: Push the API image here.
+    Value: !GetAtt ApiRepository.RepositoryUri
+  TemplateBucketName:
+    Description: Pass to `aws cloudformation deploy --s3-bucket`.
+    Value: !Ref TemplateBucket

@@ -1,0 +1,126 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Throwaway image builder - one EC2 instance in the app's private subnet downloads
+  src/source.zip from the template bucket, docker-builds the API image, pushes it to
+  ECR and terminates itself. Used because CodeBuild is quota-limited on new accounts
+  and a multi-GB push from a slow uplink keeps timing out. Delete the stack afterwards.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    ref:
+      - at: infra/README.md
+        has: when to use the image builder
+
+Parameters:
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private subnet with NAT egress (rag-app AppSubnetA).
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SourceBucket:
+    Type: String
+  RepositoryUri:
+    Type: String
+  RepositoryArn:
+    Type: String
+  ImageTag:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9._-]{1,128}$"
+  InstanceType:
+    Type: String
+    Default: m7i-flex.large
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  BuilderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${SourceBucket}/src/*"
+              - Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                Resource: !Ref RepositoryArn
+
+  BuilderProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref BuilderRole]
+
+  BuilderSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Image builder - no inbound, HTTPS out only
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: package registries / ECR / S3}
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: dnf mirrors}
+
+  Builder:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "build next to ECR; instance-initiated shutdown = terminate so it cannot linger"
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref BuilderSecurityGroup]
+      IamInstanceProfile: !Ref BuilderProfile
+      InstanceInitiatedShutdownBehavior: terminate
+      MetadataOptions: {HttpTokens: required, HttpEndpoint: enabled}
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 60, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      Tags:
+        - {Key: Name, Value: !Sub "${AWS::StackName}-builder"}
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee /var/log/image-build.log | logger -t image-build -s 2>/dev/console) 2>&1
+          trap 'echo "IMAGE_BUILD_RESULT=failed"; sleep 30; shutdown -h now' ERR
+          set -euxo pipefail
+          # safety net: never run longer than 2 hours
+          (sleep 7200; shutdown -h now) &
+          dnf install -y docker unzip
+          systemctl start docker
+          mkdir -p /build && cd /build
+          aws s3 cp s3://${SourceBucket}/src/source.zip source.zip --region ${AWS::Region}
+          unzip -q source.zip
+          aws ecr get-login-password --region ${AWS::Region} | docker login --username AWS --password-stdin "$(echo ${RepositoryUri} | cut -d/ -f1)"
+          docker build \
+            --build-arg BASE_IMAGE=public.ecr.aws/docker/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 \
+            -t ${RepositoryUri}:${ImageTag} .
+          docker push ${RepositoryUri}:${ImageTag}
+          echo "IMAGE_BUILD_RESULT=success"
+          sleep 30
+          shutdown -h now
+
+Outputs:
+  InstanceId:
+    Value: !Ref Builder

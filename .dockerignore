@@ -1,0 +1,16 @@
+.env
+.venv
+venv
+.git
+.gitignore
+**/__pycache__
+**/*.pyc
+.pytest_cache
+data
+evaluation/results
+uv.lock
+*.md
+!README.md
+logs
+tests
+requirements.in

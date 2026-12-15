@@ -1,0 +1,42 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv
+
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local tool config
+.claude/
+
+# Source documents and evaluation data (copyrighted / document-specific; not published)
+data/*.pdf
+data/*.docx
+data/*.xlsx
+data/*.csv
+evaluation/test_dataset.json
+evaluation/results/
+
+# Generated data
+data/uploads/
+data/processed/
+data/dashboards/
+data/intermediate/
+data/final_output/
+data/extracted_*/
+data/prompts/
+data/answers/
+
+# Audit log
+logs/

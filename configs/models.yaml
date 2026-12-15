@@ -1,0 +1,29 @@
+# ------------------------------------------------------------------
+# Model configuration (Step 15 — "model names")
+# Every model the pipeline calls is named here so it can be swapped
+# without touching code.
+# ------------------------------------------------------------------
+
+llm:
+  answer_model: gpt-4o-mini        # final answer generation
+  judge_model: gpt-4o-mini         # LLM-as-a-judge (Step 18)
+  vision_model: gpt-4o             # image / figure / video-frame captioning
+  topic_model: gpt-4o-mini         # semantic-chunking topic inference
+  fallback_model: ""               # Bedrock inference profile used when OpenAI fails
+                                   # (set via BEDROCK_FALLBACK_MODEL on AWS, e.g. us.anthropic.claude-haiku-5-5)
+  temperature: 0
+
+embedding:
+  model: text-embedding-3-small
+  dimensions: 1536
+  max_input_tokens: 8191           # hard limit of the embedding model
+
+reranker:
+  model: cross-encoder/ms-marco-MiniLM-L-6-v2
+  confidence_threshold: 0.85       # skip CrossEncoder when FAISS is this confident
+
+audio:
+  transcription_model: whisper-1   # audio + video soundtrack transcription
+
+moderation:
+  model: omni-moderation-latest    # optional input guardrail (OpenAI moderation API)
