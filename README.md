@@ -4,7 +4,7 @@
 
 A production-grade Retrieval-Augmented Generation (RAG) system that ingests PDFs and multi-format business documents and answers natural language questions with cited, grounded answers.
 
-**Highlights:** hybrid retrieval (FAISS + BM25 + CrossEncoder reranking) · table, figure and chart understanding (Table Transformer, GPT-4o vision, Whisper) · LLM-as-a-judge with guardrails and a red-team suite · 11-metric evaluation · FastAPI with auth, rate limits and audit logs · AWS CloudFormation deployment · 100 offline pytest tests (158 cases) run in GitHub Actions CI.
+**Highlights:** hybrid retrieval (FAISS + BM25 + CrossEncoder reranking) · table, figure and chart understanding (Table Transformer, GPT-4o vision, Whisper) · LLM-as-a-judge with guardrails and a red-team suite · 11-metric evaluation · FastAPI with auth, rate limits and audit logs · AWS CloudFormation deployment · 107 offline pytest tests (171 cases) run in GitHub Actions CI.
 
 ---
 
@@ -436,22 +436,25 @@ Runs ground-truth questions through the full pipeline and scores answers across 
 
 **Latest results** (15 questions over a 20-page insurance product brochure, top-k 5 with reranking, `gpt-4o-mini`
 answers and judge; the brochure and its Q&A set are not included in this repo for copyright reasons).
-"Before" is the June 2026 run; "after" adds answer-based citations and stricter grounding (below).
+"Baseline" is the June 2026 run; fix 1 adds answer-based citations and stricter grounding; fix 2 re-indexes
+the text that was missing from the index and tags every line with its exact page (both below).
 
-| Metric | Before | After |
-|---|---|---|
-| Hallucination rate (answer sentences not supported by the context) | 17.8% | **7.2%** |
-| Citation accuracy (judge, 0-10) | 5.3 | **7.1** |
-| Pages cited per answer (relevant pages: 1-3) | 12.2 | **1.4** |
-| Answers citing exactly the relevant pages | 0 / 15 | **6 / 15** |
-| Answers citing at least one relevant page | 13 / 15 | 11 / 15 |
-| Answer correctness / faithfulness / completeness (0-10) | 8.6 / 8.5 / 8.2 | **8.9 / 8.9 / 8.7** |
-| Answer relevance (0-10) | 9.7 | 9.3 |
-| Numerical F1 (corrected metric, applied to both runs) | 0.43 | **0.73** |
-| Hit rate / MRR (retrieval, unchanged by this fix) | 0.87 / 0.87 | 0.87 / 0.87 |
-| Avg latency / cost per 15-question run | 4.2 s / ~$0.008 | 5.2 s / ~$0.008 |
+| Metric | Baseline | Fix 1: citations | Fix 2: retrieval |
+|---|---|---|---|
+| Hit rate / MRR (relevant page retrieved in top 5) | 0.87 / 0.87 | 0.87 / 0.87 | **1.00** / 0.89 |
+| Hallucination rate (answer sentences not supported by the context) | 17.8% | 7.2% | **4.3%** |
+| Citation accuracy (judge, 0-10) | 5.3 | 7.1 | **9.4** |
+| Pages cited per answer (relevant pages: 1-3) | 12.2 | 1.4 | **1.2** |
+| Answers citing exactly the relevant pages | 0 / 15 | 6 / 15 | **10 / 15** |
+| Answers citing at least one relevant page | 13 / 15 | 11 / 15 | **14 / 15** |
+| Answer correctness / faithfulness / completeness (0-10) | 8.6 / 8.5 / 8.2 | 8.9 / 8.9 / 8.7 | **9.7 / 9.7 / 9.6** |
+| Answer relevance (0-10) | 9.7 | 9.3 | **9.9** |
+| Numerical F1 (corrected metric, applied to all runs) | 0.43 | 0.73 | **0.87** |
+| Avg latency / cost per 15-question run | 4.2 s / ~$0.008 | 5.2 s / ~$0.008 | 6.4 s / ~$0.008 |
 
-**What changed and why**
+Each column is a single run on 15 questions, so differences of one answer (~0.5 point, ~3% hallucination) are noise.
+
+**Fix 1: citations**
 - *Cause:* every retrieved chunk was cited, and semantic chunks group sentences by topic across the whole
   document (one chunk spanned pages 1-20), so answers cited 9-14 pages. The prompt only said "do not hallucinate".
 - *Fix:* each source line is tagged with its page (`[p. 13]`); the model must end every sentence with `(p. N)` and may
@@ -460,6 +463,19 @@ answers and judge; the brochure and its Q&A set are not included in this repo fo
 - *Trade-off:* far more precise citations, but a few answers cite a summary page instead of the detail page, so
   "cites at least one relevant page" dropped from 13 (by citing nearly everything) to 11.
 
+**Fix 2: retrieval misses** (a "what is the product?" question and a "which options does it offer?" question)
+- *Cause:* the answers were not in the index at all. The index had been built by an earlier pipeline version that
+  kept only `paragraph` elements, so every heading and boxed callout (`title`, `figure_caption`, `table` layout
+  elements: about 6,150 characters, 20% of the body text) was dropped, including the product's own definition
+  and the boxed heading that introduces its list of options. Re-indexing with the current pipeline restored them.
+- *Second bug, exposed by the re-index:* the PII masker treated a table's header row of ages
+  ("Age 50 55 60 65 70 75") as a phone number and replaced it with `[PHONE]`, so the model read the wrong column.
+  Rows of 1-2 digit numbers are now kept (real phone formats such as `01 23 45 67 89` are still masked).
+- *Exact pages:* chunks now store `line_pages`, the page of every line, through every chunking strategy, token-limit
+  splits, the index and both retrievers, so prompts tag each line with its real page even when a chunk spans pages.
+- *Chunking:* recursive (reading-order) chunking scored the same within noise (hallucination 3.3%, correctness 9.9,
+  citation accuracy 8.0); semantic stays the default for its better citations.
+
 **Evaluation fixes made along the way** (so the numbers mean what they say)
 - Semantic similarity compared the answer with its nearest *index chunk*, not the ground truth; it now uses the
   ground truth (new score 0.81, not comparable with the old 0.72).
@@ -467,8 +483,8 @@ answers and judge; the brochure and its Q&A set are not included in this repo fo
 - The "not enough information" message is an abstention, not a hallucination; it is reported separately.
 - `evaluate.py` no longer reads `.env` or creates an API client at import time, so its scoring code is unit-tested in CI.
 
-**Still open:** two questions miss the relevant page at retrieval (hit rate 0.87), and two answers add one
-unsupported detail each.
+**Still open:** two answers add one unsupported detail each (Q06, Q07); the eval set is 15 questions on a single
+document, so treat the numbers as directional.
 
 To evaluate on your own document, copy `evaluation/test_dataset.example.json` to `evaluation/test_dataset.json` (git-ignored) and write Q&A pairs with the pages that contain each answer.
 

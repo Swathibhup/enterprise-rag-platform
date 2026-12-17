@@ -19,16 +19,17 @@ def _escape_delimiters(text: str) -> str:
                 .replace("=====", "= = =").replace('"', "'"))
 
 
-def _page_tagged(content: str, pages) -> str:
+def _page_tagged(content: str, pages, line_pages=None) -> str:
     """
     Prefix each run of lines with its page, e.g. "[p. 13]", so the model can cite the exact page.
 
-    Semantic chunks group sentences by topic across the document, so one chunk can span many
-    pages. The indexer stores one page per non-empty line; when the counts match, tag the lines.
-    Otherwise return the content unchanged (the <source> header still lists the pages).
+    A chunk can span several pages (semantic chunks group sentences by topic across the document).
+    Chunks store `line_pages`, one page per non-empty line; older indexes stored one entry per line
+    in `pages`. If neither lines up with the content, return it unchanged (the <source> header
+    still lists the pages).
     """
     lines = [l for l in str(content).split("\n") if l.strip()]
-    pages = list(pages or [])
+    pages = list(line_pages or []) if line_pages and len(line_pages) == len(lines) else list(pages or [])
     if not lines or len(lines) != len(pages):
         return str(content)
     out, last = [], None
@@ -81,7 +82,7 @@ class PromptBuilder:
                 "pages": ";".join(str(p) for p in _unique_pages(r.get("pages", []))),
                 "type": r.get("source", r.get("chunk_type", "unknown")) or "unknown",
                 "document": _escape_delimiters(str(r.get("document") or "")),
-                "content": _escape_delimiters(_page_tagged(r.get("content", ""), r.get("pages", []))),
+                "content": _escape_delimiters(_page_tagged(r.get("content", ""), r.get("pages", []), r.get("line_pages"))),
             }
             size = len(row["content"]) + 40
             if rows and total + size > self.max_context_chars:
@@ -130,7 +131,7 @@ class PromptBuilder:
             # and the content can't close the fence early.
             section = f"""
 <source id="{idx}" document="{document}" pages="{_unique_pages(pages)}" type="{_escape_delimiters(str(source))}">
-{_escape_delimiters(_page_tagged(content, pages))}
+{_escape_delimiters(_page_tagged(content, pages, result.get("line_pages")))}
 </source>
 """
 

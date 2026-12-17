@@ -218,3 +218,14 @@ def test_stream_emits_tokens_then_meta(workspace, invoices_csv):
     text = "".join(p for k, p in events if k == "token")
     assert "billing@corp.com" not in text and "[EMAIL]" in text
     assert events[-1][1]["judge"]["verdict"] == "pass"
+
+
+def test_index_and_retriever_keep_line_pages(workspace, policy_txt):
+    """Per-line pages must survive indexing so prompts can tag lines with their exact page."""
+    manager = IndexManager()
+    index_file(policy_txt, embed_fn=fake_embed, manager=manager, strategy="recursive", log=lambda *a: None)
+    _, meta = manager.load()
+    assert meta and all(len(m["line_pages"]) == len([l for l in m["content"].split("\n") if l.strip()]) for m in meta)
+    semantic = FakeSemanticRetriever(manager.index_path, meta)
+    retriever = HybridRetriever(manager.index_path, manager.metadata_path, semantic_retriever=semantic)
+    assert retriever._result(0)["line_pages"] == meta[0]["line_pages"]

@@ -141,6 +141,11 @@ class Retriever:
                         []
                     ),
 
+                    "line_pages":
+                    metadata.get(
+                        "line_pages"
+                    ),
+
                     "content":
                     metadata.get(
                         "content",

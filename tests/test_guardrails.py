@@ -85,3 +85,15 @@ def test_streaming_guard_catches_pii_split_across_tokens():
     assert "john.doe@example.com" not in out
     assert "[EMAIL]" in out
     assert out.endswith("Thanks")
+
+
+def test_table_row_of_short_numbers_is_not_a_phone():
+    text = "Age 50 55 60 65 70 75"
+    result = detect_and_mask(text)
+    assert result.found == {} and result.text == text
+
+
+@pytest.mark.parametrize("phone", ["555.010.4477", "(555) 010-4477", "+1 555 010 4477",
+                                   "01 23 45 67 89", "+33 1 23 45 67 89"])
+def test_real_phone_formats_are_still_masked(phone):
+    assert "PHONE" in detect_and_mask(f"call {phone} today").found

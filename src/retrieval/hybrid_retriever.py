@@ -79,6 +79,7 @@ class HybridRetriever:
             "chunk_id": m.get("chunk_id"),
             "chunk_type": m.get("chunk_type"),
             "pages": m.get("pages", []),
+            "line_pages": m.get("line_pages"),
             "content": m.get("content", ""),
             "document": m.get("document"),
             "source": m.get("source", m.get("chunk_type")),

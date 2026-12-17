@@ -69,6 +69,27 @@ def _elements_in(start: int, end: int, spans) -> list[int]:
     return [idx for s, e, idx in spans if s < end and e > start]
 
 
+def line_pages(content: str, members: list[dict]) -> list:
+    """
+    Page of every non-empty line of `content`, so answers can cite the exact page even when a
+    chunk spans several pages. Each line is matched to the member element whose text contains it
+    (searching forward, then from the start); unmatched lines inherit the previous line's page.
+    """
+    lines = [l.strip() for l in (content or "").split("\n") if l.strip()]
+    texts = [(m.get("meaning") or "") for m in members]
+    out, j = [], 0
+    last = members[0].get("page") if members else None
+    for line in lines:
+        k = next((i for i in range(j, len(texts)) if line in texts[i]), None)
+        if k is None:
+            k = next((i for i in range(len(texts)) if line in texts[i]), None)
+        if k is not None:
+            j = k
+            last = members[k].get("page", last)
+        out.append(last)
+    return out
+
+
 def _make_chunk(content: str, members: list[dict], strategy: str, chunk_type: str | None = None) -> dict:
     pages = sorted({m.get("page") for m in members if m.get("page") is not None})
     sources = Counter(m.get("source", "paragraph") for m in members)
@@ -77,6 +98,7 @@ def _make_chunk(content: str, members: list[dict], strategy: str, chunk_type: st
         "chunk_id": str(uuid.uuid4()),
         "chunk_type": chunk_type or source,
         "pages": pages,
+        "line_pages": line_pages(content, members),
         "content": content.strip(),
         "document": members[0].get("document") if members else None,
         "source": source,
@@ -307,8 +329,14 @@ def enforce_token_limit(chunks: Iterable[dict], max_tokens: int) -> list[dict]:
         if count_tokens(c["content"]) <= max_tokens:
             out.append(c)
             continue
+        lines = [l.strip() for l in c["content"].split("\n") if l.strip()]
+        per_line = c.get("line_pages") if len(c.get("line_pages") or []) == len(lines) else None
         for s, e in split_recursive(c["content"], max_tokens):
-            out.append({**c, "chunk_id": str(uuid.uuid4()), "content": c["content"][s:e].strip()})
+            piece = c["content"][s:e].strip()
+            part = {**c, "chunk_id": str(uuid.uuid4()), "content": piece}
+            if per_line:   # keep one page per line for the piece
+                part["line_pages"] = line_pages(piece, [{"meaning": l, "page": p} for l, p in zip(lines, per_line)])
+            out.append(part)
     return out
 
 

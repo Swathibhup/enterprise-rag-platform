@@ -53,7 +53,7 @@ _PATTERNS: list[tuple[str, re.Pattern, callable | None]] = [
     ("IBAN", re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b"), None),
     ("PHONE", re.compile(
         r"(?<![\w$.,])(?:\+\d|\(\d|\d)[\d \-.()]{7,16}\d(?![\w%])"
-    ), lambda s: 10 <= len(re.sub(r"\D", "", s)) <= 15),
+    ), lambda s: 10 <= len(re.sub(r"\D", "", s)) <= 15 and not _is_number_list(s)),
     ("IP_ADDRESS", re.compile(
         r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
     ), None),
@@ -68,6 +68,17 @@ class PIIResult:
     @property
     def has_pii(self) -> bool:
         return bool(self.found)
+
+
+def _is_number_list(s: str) -> bool:
+    """
+    A row of short numbers such as a table header "50 55 60 65 70 75" (ages) is data, not a phone.
+    Phone numbers have 3+ digit groups, or start with "0" / "+" when written in pairs
+    ("01 23 45 67 89", "+33 1 23 45 67 89"), so only those all-short, unprefixed runs are exempt.
+    """
+    s = s.strip()
+    groups = re.findall(r"\d+", s)
+    return len(groups) >= 3 and all(len(g) <= 2 for g in groups) and not s.startswith(("0", "+", "("))
 
 
 def _is_plain_number(s: str) -> bool:

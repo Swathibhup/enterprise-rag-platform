@@ -299,6 +299,8 @@ class SemanticChunkGenerator:
         print(f"  Topic distribution: {dist}")
 
         # ── Step 3: split into max-size chunks ───────────────────
+        from src.chunking.strategies import line_pages
+
         chunks = []
 
         def _emit(topic, text, members):
@@ -307,6 +309,7 @@ class SemanticChunkGenerator:
                 "chunk_id":   str(uuid.uuid4()),
                 "chunk_type": topic,
                 "pages":      sorted({m["page"] for m in members if m.get("page") is not None}),
+                "line_pages": line_pages(text, members),
                 "content":    text.strip(),
                 "document":   members[0].get("document"),
                 "source":     sources.most_common(1)[0][0],

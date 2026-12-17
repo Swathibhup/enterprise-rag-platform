@@ -97,3 +97,48 @@ def test_abstention_is_not_counted_as_hallucination():
     assert s["hallucination_rate"] == round(1 / 3, 4)
     assert s["unsupported_examples"] == ["Loans charge interest."]
     assert hallucination_scores(0, 1, ["The document does not contain enough information."])["hallucination_rate"] == 0.0
+
+
+# ---------- line_pages: exact page per line, stored on every chunk ----------
+
+ELEMENTS = [
+    {"page": 4, "source": "title", "meaning": "What is the plan?", "document": "d.pdf"},
+    {"page": 6, "source": "paragraph", "meaning": "The plan covers home repairs\nand roof damage.", "document": "d.pdf"},
+    {"page": 16, "source": "figure_caption", "meaning": "Optional riders add flood cover.", "document": "d.pdf"},
+]
+
+
+def test_line_pages_maps_each_line_to_its_element_page():
+    from src.chunking.strategies import line_pages
+    content = "What is the plan?\nThe plan covers home repairs\nand roof damage.\nOptional riders add flood cover."
+    assert line_pages(content, ELEMENTS) == [4, 6, 6, 16]
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "recursive", "graph"])
+def test_every_chunking_strategy_stores_line_pages(strategy):
+    from src.chunking import strategies
+    fn = {"fixed": strategies.fixed_size_chunks, "recursive": strategies.recursive_chunks,
+          "graph": strategies.graph_chunks}[strategy]
+    chunks = fn(ELEMENTS)
+    for c in chunks:
+        lines = [l for l in c["content"].split("\n") if l.strip()]
+        assert len(c["line_pages"]) == len(lines)
+        assert set(c["line_pages"]) <= set(c["pages"])
+
+
+def test_prompt_uses_line_pages_when_pages_are_unique():
+    chunk = {"pages": [4, 6], "line_pages": [4, 6, 6], "source": "paragraph",
+             "content": "What is the plan?\nThe plan covers home repairs\nand roof damage."}
+    prompt = PromptBuilder().build_prompt("What is the plan?", [chunk])
+    assert "[p. 4] What is the plan?" in prompt and "[p. 6] The plan covers home repairs" in prompt
+
+
+def test_token_limit_split_keeps_line_pages_aligned():
+    from src.chunking.strategies import enforce_token_limit
+    lines = [f"Sentence number {i} about benefits and coverage details here." for i in range(60)]
+    chunk = {"chunk_id": "x", "pages": [1, 2], "content": "\n".join(lines), "line_pages": [1] * 30 + [2] * 30}
+    parts = enforce_token_limit([chunk], max_tokens=120)
+    assert len(parts) > 1
+    for p in parts:
+        assert len(p["line_pages"]) == len([l for l in p["content"].split("\n") if l.strip()])
+    assert parts[0]["line_pages"][0] == 1 and parts[-1]["line_pages"][-1] == 2

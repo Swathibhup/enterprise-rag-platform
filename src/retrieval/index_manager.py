@@ -235,6 +235,8 @@ class IndexManager:
                     "source": c.get("source", c.get("chunk_type")),
                     "strategy": c.get("strategy"),
                 }
+                if c.get("line_pages"):
+                    record["line_pages"] = c["line_pages"]
                 if c.get("injection_flags"):
                     record["injection_flags"] = c["injection_flags"]
                 metadata.append(record)
