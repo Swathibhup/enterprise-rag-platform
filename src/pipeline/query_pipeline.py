@@ -73,10 +73,12 @@ def sanitize_context(chunks: list[dict]) -> list[dict]:
     return out
 
 
-def _sources_from(reranked: list[dict]) -> list[dict]:
-    from src.answering.citation_builder import CitationBuilder
+def _sources_from(reranked: list[dict], answer: str | None = None) -> list[dict]:
+    """Sources the answer actually cites (by its inline "(p. N)" tags); all retrieved chunks if it cites none."""
+    from src.answering.citation_builder import CitationBuilder, select_cited
 
-    citations = CitationBuilder().build_citations(reranked)
+    cited = select_cited(answer, reranked)[1] if answer else reranked
+    citations = CitationBuilder().build_citations(cited)
     by_chunk = {r.get("chunk_id"): r for r in reranked}
     out = []
     for c in citations:
@@ -308,7 +310,7 @@ class QueryPipeline:
 
         # Step 17 — citations
         with st("S17 Citations"):
-            sources = _sources_from(reranked)
+            sources = _sources_from(reranked, final)
 
         return QueryResult(
             question=question,
@@ -385,7 +387,7 @@ class QueryPipeline:
                 judge_info = self.judge.evaluate(guard.query, context, answer).to_dict()
 
         result = QueryResult(
-            question=question, answer=answer, sources=_sources_from(reranked),
+            question=question, answer=answer, sources=_sources_from(reranked, answer),
             guardrails={"input": guard.to_dict(),
                         "output": {"pii_masked": out_guard.pii_found, "moderation": moderation}},
             judge=judge_info, retrieval_mode=mode, chunks_used=len(reranked),

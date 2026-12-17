@@ -4,7 +4,7 @@
 
 A production-grade Retrieval-Augmented Generation (RAG) system that ingests PDFs and multi-format business documents and answers natural language questions with cited, grounded answers.
 
-**Highlights:** hybrid retrieval (FAISS + BM25 + CrossEncoder reranking) · table, figure and chart understanding (Table Transformer, GPT-4o vision, Whisper) · LLM-as-a-judge with guardrails and a red-team suite · 11-metric evaluation · FastAPI with auth, rate limits and audit logs · AWS CloudFormation deployment · 88 offline pytest tests (140 cases) run in GitHub Actions CI.
+**Highlights:** hybrid retrieval (FAISS + BM25 + CrossEncoder reranking) · table, figure and chart understanding (Table Transformer, GPT-4o vision, Whisper) · LLM-as-a-judge with guardrails and a red-team suite · 11-metric evaluation · FastAPI with auth, rate limits and audit logs · AWS CloudFormation deployment · 100 offline pytest tests (158 cases) run in GitHub Actions CI.
 
 ---
 
@@ -434,18 +434,41 @@ All settings live in [configs/security.yaml](configs/security.yaml); secrets liv
 
 Runs ground-truth questions through the full pipeline and scores answers across 11 metrics. Questions are evaluated **in parallel** (ThreadPoolExecutor, 5 workers) for ~3–4× speedup.
 
-**Latest results** (15 questions over a 20-page insurance product brochure, top-k 5 with reranking; the brochure and its Q&A set are not included in this repo for copyright reasons):
+**Latest results** (15 questions over a 20-page insurance product brochure, top-k 5 with reranking, `gpt-4o-mini`
+answers and judge; the brochure and its Q&A set are not included in this repo for copyright reasons).
+"Before" is the June 2026 run; "after" adds answer-based citations and stricter grounding (below).
 
-| Metric | Score | Metric | Score |
-|---|---|---|---|
-| Answer relevance | 9.7 / 10 | Hit rate | 0.87 |
-| Answer correctness | 8.6 / 10 | MRR | 0.87 |
-| Faithfulness | 8.5 / 10 | Semantic similarity | 0.72 |
-| Completeness | 8.2 / 10 | Hallucination rate | 0.18 |
-| Citation accuracy | 5.3 / 10 | Numerical F1 | 0.39 |
-| Avg latency | 4.2 s | Cost (15 questions) | ~$0.008 |
+| Metric | Before | After |
+|---|---|---|
+| Hallucination rate (answer sentences not supported by the context) | 17.8% | **7.2%** |
+| Citation accuracy (judge, 0-10) | 5.3 | **7.1** |
+| Pages cited per answer (relevant pages: 1-3) | 12.2 | **1.4** |
+| Answers citing exactly the relevant pages | 0 / 15 | **6 / 15** |
+| Answers citing at least one relevant page | 13 / 15 | 11 / 15 |
+| Answer correctness / faithfulness / completeness (0-10) | 8.6 / 8.5 / 8.2 | **8.9 / 8.9 / 8.7** |
+| Answer relevance (0-10) | 9.7 | 9.3 |
+| Numerical F1 (corrected metric, applied to both runs) | 0.43 | **0.73** |
+| Hit rate / MRR (retrieval, unchanged by this fix) | 0.87 / 0.87 | 0.87 / 0.87 |
+| Avg latency / cost per 15-question run | 4.2 s / ~$0.008 | 5.2 s / ~$0.008 |
 
-Next improvements: cite only the chunks an answer uses (citation accuracy), and ignore list markers and page numbers in numerical F1.
+**What changed and why**
+- *Cause:* every retrieved chunk was cited, and semantic chunks group sentences by topic across the whole
+  document (one chunk spanned pages 1-20), so answers cited 9-14 pages. The prompt only said "do not hallucinate".
+- *Fix:* each source line is tagged with its page (`[p. 13]`); the model must end every sentence with `(p. N)` and may
+  not add background knowledge, definitions or acronym expansions; code keeps only cited pages that were actually in
+  the retrieved context, and a "not enough information" answer cites nothing.
+- *Trade-off:* far more precise citations, but a few answers cite a summary page instead of the detail page, so
+  "cites at least one relevant page" dropped from 13 (by citing nearly everything) to 11.
+
+**Evaluation fixes made along the way** (so the numbers mean what they say)
+- Semantic similarity compared the answer with its nearest *index chunk*, not the ground truth; it now uses the
+  ground truth (new score 0.81, not comparable with the old 0.72).
+- Numerical F1 counted page citations and list markers ("(p. 13)", "(1)") as wrong numbers; they are now ignored.
+- The "not enough information" message is an abstention, not a hallucination; it is reported separately.
+- `evaluate.py` no longer reads `.env` or creates an API client at import time, so its scoring code is unit-tested in CI.
+
+**Still open:** two questions miss the relevant page at retrieval (hit rate 0.87), and two answers add one
+unsupported detail each.
 
 To evaluate on your own document, copy `evaluation/test_dataset.example.json` to `evaluation/test_dataset.json` (git-ignored) and write Q&A pairs with the pages that contain each answer.
 

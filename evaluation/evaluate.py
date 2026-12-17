@@ -53,14 +53,22 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-os.chdir(ROOT)
-
-from dotenv import load_dotenv
-load_dotenv(override=True)
 
 from openai import OpenAI
 
-client = OpenAI()
+
+class _LazyClient:
+    """Create the OpenAI client on first use, so importing this module (e.g. from the unit tests)
+    needs no API key, reads no .env and makes no network calls."""
+    _client = None
+
+    def __getattr__(self, name):
+        if _LazyClient._client is None:
+            _LazyClient._client = OpenAI()
+        return getattr(_LazyClient._client, name)
+
+
+client = _LazyClient()
 
 # OpenAI pricing (per 1M tokens, as of mid-2025)
 MINI_INPUT_COST_PER_1M   = 0.15   # gpt-4o-mini
@@ -184,33 +192,45 @@ def embed_text(text: str) -> np.ndarray:
 
 def score_semantic_similarity(answer: str, ground_truth: str, retriever=None):
     """
-    Cosine similarity between answer and ground truth (0-1).
+    Cosine similarity between the answer and the ground-truth answer (0-1).
 
-    If a pre-loaded Retriever is passed, we embed only the answer (1 API call)
-    and compare it against the best-matching chunk embedding already in the FAISS
-    index — avoiding a second embed call for the ground truth.
-
-    Falls back to two embed calls when no retriever is available.
+    Earlier versions compared the answer with its nearest chunk in the FAISS index when a
+    retriever was passed, which measured "sounds like the document", not "matches the right
+    answer" (and broke when the retriever became hybrid). `retriever` is kept only for
+    backward compatibility and is ignored.
     """
     v_answer = embed_text(answer)
-
-    if retriever is not None:
-        # Re-use the already-loaded FAISS index: search with the answer embedding
-        q = v_answer.reshape(1, -1).copy()
-        import faiss as _faiss
-        _faiss.normalize_L2(q)
-        scores, _ = retriever.index.search(q, 1)
-        sim  = float(scores[0][0])
-        cost = len(answer.split()) / 1_000_000 * EMBED_COST_PER_1M
-    else:
-        v_truth = embed_text(ground_truth)
-        sim  = float(np.dot(v_answer, v_truth))
-        cost = (len(answer.split()) + len(ground_truth.split())) / 1_000_000 * EMBED_COST_PER_1M
-
+    v_truth = embed_text(ground_truth)
+    sim = float(np.dot(v_answer, v_truth))
+    cost = (len(answer.split()) + len(ground_truth.split())) / 1_000_000 * EMBED_COST_PER_1M
     return round(max(sim, 0.0), 4), cost
 
 
 # (Group D hallucination detection is now merged into score_llm_judge_and_hallucination above)
+
+
+def hallucination_scores(supported: int, unsupported: int, unsupported_examples: list) -> dict:
+    """
+    Share of answer sentences not grounded in the context.
+
+    The "not enough information" message is an abstention, not a made-up claim: the judge
+    sometimes lists it as unsupported, so it is removed from the count and reported separately.
+    """
+    from src.answering.citation_builder import _norm, no_answer_message
+
+    refusal = _norm(no_answer_message())
+    examples = list(unsupported_examples or [])
+    abstentions = [e for e in examples if refusal and refusal in _norm(e)]
+    real = [e for e in examples if e not in abstentions]
+    unsupported = max(0, int(unsupported) - len(abstentions))
+    total = int(supported) + unsupported
+    return {
+        "hallucination_rate": round(unsupported / total, 4) if total else 0.0,
+        "supported_sentences": int(supported),
+        "unsupported_sentences": unsupported,
+        "unsupported_examples": real,
+        "abstentions": len(abstentions),
+    }
 
 
 # ==============================================================================
@@ -218,9 +238,17 @@ def score_semantic_similarity(answer: str, ground_truth: str, retriever=None):
 # ==============================================================================
 
 def extract_numbers(text: str) -> set:
-    """Extract all numeric tokens: $9,167 → 9167, 3.5% → 3.5, 90 → 90."""
+    """Extract numeric facts: $9,167 → 9167, 3.5% → 3.5, 90 → 90.
+
+    Ignores page citations like "(p. 13)" and list markers like "(1)" or "2." at the start of a
+    line, which are formatting, not facts (they used to count as wrong numbers).
+    """
+    from src.answering.citation_builder import strip_page_refs
+    clean = strip_page_refs(text)
+    clean = re.sub(r"\(\d{1,2}\)", " ", clean)                     # (1) (2) list markers
+    clean = re.sub(r"(?m)^\s*\d{1,2}[.)]\s+", " ", clean)            # "1. " / "2) " at line start
     # Remove commas inside numbers, then find all numeric patterns
-    clean = text.replace(",", "")
+    clean = clean.replace(",", "")
     tokens = re.findall(r'\d+\.?\d*', clean)
     return set(tokens)
 
@@ -298,7 +326,7 @@ def run_query_pipeline(question, top_k, retriever, reranker, skip_reranker=False
 
     from src.answering.prompt_builder import PromptBuilder
     from src.answering.answer_generator import AnswerGenerator
-    from src.answering.citation_builder import CitationBuilder
+    from src.answering.citation_builder import select_cited
 
     # Retrieve
     retrieved = retriever.search(query=question, top_k=top_k * 4)
@@ -333,18 +361,15 @@ def run_query_pipeline(question, top_k, retriever, reranker, skip_reranker=False
     gen_cost      = (input_tokens  / 1_000_000 * MINI_INPUT_COST_PER_1M +
                      output_tokens / 1_000_000 * MINI_OUTPUT_COST_PER_1M)
 
-    # Citations
-    citation_builder = CitationBuilder()
-    citations = citation_builder.build_citations(reranked)
+    # Citations: only the pages the answer cites inline, e.g. "(p. 13)"
+    # (falls back to every retrieved chunk if the answer cites nothing)
+    cited_pages, _, _ = select_cited(answer, reranked)
 
     context = "\n\n".join(
         f"[Pages {r.get('pages',[])} | {r.get('chunk_type','?')}]\n{r.get('content','')}"
         for r in reranked
     )
 
-    cited_pages = sorted(set(
-        p for c in citations for p in c.get("pages", [])
-    ))
 
     return answer, context, cited_pages, retrieved, reranked, input_tokens + output_tokens, gen_cost
 
@@ -382,7 +407,8 @@ def evaluate(question_ids=None, output_path=None, top_k=5, skip_reranker=False):
     print("=" * 70)
     print(f"  Questions     : {len(dataset)}")
     print(f"  top_k         : {top_k}")
-    print(f"  Reranker      : {'disabled' if skip_reranker else 'enabled (BAAI/bge-reranker-v2-m3)'}")
+    from src.utils.config import cfg
+    print(f"  Reranker      : {'disabled' if skip_reranker else 'enabled (' + cfg('models.reranker.model', 'cross-encoder/ms-marco-MiniLM-L-6-v2') + ')'}")
     print(f"  Judge model   : gpt-4o-mini (merged judge+hallucination)")
     print("=" * 70)
 
@@ -472,17 +498,10 @@ def evaluate(question_ids=None, output_path=None, top_k=5, skip_reranker=False):
                 question, ground_truth, context, answer, relevant_pages, cited_pages
             )
 
-            supported_n   = combined.get("supported",   0)
-            unsupported_n = combined.get("unsupported", 0)
-            total_sents   = supported_n + unsupported_n
-            halluc_rate   = round(unsupported_n / total_sents, 4) if total_sents > 0 else 0.0
-            halluc = {
-                "hallucination_rate":    halluc_rate,
-                "supported_sentences":   supported_n,
-                "unsupported_sentences": unsupported_n,
-                "unsupported_examples":  combined.get("unsupported_sentences", [])
-            }
-            print(f"      hallucination_rate={halluc_rate}  ({unsupported_n} unsupported)")
+            halluc = hallucination_scores(combined.get("supported", 0), combined.get("unsupported", 0),
+                                          combined.get("unsupported_sentences", []))
+            print(f"      hallucination_rate={halluc['hallucination_rate']}  "
+                  f"({halluc['unsupported_sentences']} unsupported, {halluc['abstentions']} abstention)")
 
             # ── Group B: Retrieval ───────────────────────────────
             retrieval_scores = score_retrieval(reranked, relevant_pages)
@@ -726,6 +745,10 @@ def _print_summary(results, summary, category_summary, total_tokens, total_cost,
 # ==============================================================================
 
 if __name__ == "__main__":
+    # Script-only setup (kept out of import time): run from the repo root and load the local .env.
+    os.chdir(ROOT)
+    from dotenv import load_dotenv
+    load_dotenv(override=True)
 
     parser = argparse.ArgumentParser(
         description="Evaluate the RAG pipeline — extended 11-metric suite"
