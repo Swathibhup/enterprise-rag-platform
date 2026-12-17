@@ -1,8 +1,10 @@
 # Document Intelligence RAG Pipeline
 
+[![tests](https://github.com/Swathibhup/enterprise-rag-platform/actions/workflows/tests.yml/badge.svg)](https://github.com/Swathibhup/enterprise-rag-platform/actions/workflows/tests.yml)
+
 A production-grade Retrieval-Augmented Generation (RAG) system that ingests PDFs and multi-format business documents and answers natural language questions with cited, grounded answers.
 
-**Highlights:** hybrid retrieval (FAISS + BM25 + CrossEncoder reranking) · table, figure and chart understanding (Table Transformer, GPT-4o vision, Whisper) · LLM-as-a-judge with guardrails and a red-team suite · 11-metric evaluation · FastAPI with auth, rate limits and audit logs · AWS CloudFormation deployment · 88 offline pytest tests (140 cases).
+**Highlights:** hybrid retrieval (FAISS + BM25 + CrossEncoder reranking) · table, figure and chart understanding (Table Transformer, GPT-4o vision, Whisper) · LLM-as-a-judge with guardrails and a red-team suite · 11-metric evaluation · FastAPI with auth, rate limits and audit logs · AWS CloudFormation deployment · 88 offline pytest tests (140 cases) run in GitHub Actions CI.
 
 ---
 
@@ -580,7 +582,8 @@ uvicorn backend.app:app --host 127.0.0.1 --port 8000
 uv sync --group dev        # or: pip install -r requirements-dev.txt
 pytest
 ```
-The tests use offline fakes for OpenAI, so no API key is needed. `tests/postman_collection.json` covers the same endpoints for manual / Newman runs.
+The tests use offline fakes for OpenAI, so no API key is needed. GitHub Actions runs the same suite on every push and pull request
+(`.github/workflows/tests.yml`): hash-checked install, no secrets, no model downloads. `tests/postman_collection.json` covers the same endpoints for manual / Newman runs.
 
 ### Run in Docker
 ```bash
